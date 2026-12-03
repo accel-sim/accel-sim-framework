@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -140,6 +141,9 @@ std::unordered_map<CUcontext, FILE *> ctx_resultsFile;
 std::unordered_map<CUcontext, std::string> ctx_current_kernel_name;
 
 std::unordered_map<std::string, uint64_t> inst_usage_counters;
+// reported_dynamic_instr_counter at kernel entry; the histogram must sum to
+// its growth over the kernel
+uint64_t inst_histogram_reported_base = 0;
 
 std::string kernel_ranges = "";
 
@@ -799,6 +803,11 @@ static void enter_kernel_launch(CUcontext ctx, CUfunction func,
   ctx_kernelid[ctx]++;
   ctx_current_kernel_name[ctx] =
       std::string(nvbit_get_func_name(ctx, func, true));
+  if (inst_histogram) {
+    // Graph-launched kernels never reach leave_kernel_launch: drop their counts
+    inst_usage_counters.clear();
+    inst_histogram_reported_base = reported_dynamic_instr_counter;
+  }
   recv_thread_receiving = true;
 }
 
@@ -852,35 +861,48 @@ static void leave_kernel_launch(CUcontext ctx, CUfunction func) {
 
   if (!stop_report) {
     if (inst_histogram) {
-      // Dump instruction histogram (if requested)
+      // Counts are received warp instructions, before spin-loop fast-forward
+      // and post-processing collapse, so the trace body may hold fewer.
       std::vector<const std::pair<const std::string, uint64_t> *>
           sorted_inst_usage;
       sorted_inst_usage.reserve(inst_usage_counters.size());
-      int max_key_chars = 11;
+      int max_key_chars = (int)strlen("INSTRUCTION");
+      uint64_t total = 0;
       for (const auto &kv : inst_usage_counters) {
         sorted_inst_usage.push_back(&kv);
         max_key_chars = std::max(max_key_chars, (int)kv.first.size());
+        total += kv.second;
+      }
+      uint64_t expected =
+          reported_dynamic_instr_counter - inst_histogram_reported_base;
+      if (total != expected) {
+        fprintf(stderr,
+                "HISTOGRAM: kernel %d histogram sums to %" PRIu64
+                " instructions, expected %" PRIu64
+                " (reported_dynamic_instr_counter delta)\n",
+                ctx_kernelid[ctx] - 1, total, expected);
+        abort();
       }
 
-      std::sort(sorted_inst_usage.begin(), sorted_inst_usage.end(),
-                [](auto a, auto b) { return a->second > b->second; });
+      std::sort(
+          sorted_inst_usage.begin(), sorted_inst_usage.end(),
+          [](const auto *a, const auto *b) { return a->second > b->second; });
 
       if (!sorted_inst_usage.empty()) {
-        int maxValue = sorted_inst_usage.front()->second;
-        int max_value_chars = std::max(9, (int)std::to_string(maxValue).size());
+        uint64_t max_value = sorted_inst_usage.front()->second;
+        int max_value_chars = std::max((int)strlen("FREQUENCY"),
+                                       (int)std::to_string(max_value).size());
         fprintf(ctx_resultsFile[ctx], "# %-*s%-*sHISTOGRAM\n",
                 max_key_chars + 1, "INSTRUCTION", max_value_chars + 1,
                 "FREQUENCY");
         for (const auto *kv : sorted_inst_usage) {
-          int count = std::max(1, (int)(20.0 * kv->second / maxValue));
-          std::string bar;
-          bar.reserve(count * 3);
-          for (int i = 0; i < count; ++i)
-            bar += "█";
-          fprintf(ctx_resultsFile[ctx], "# %-*s%-*lu%s\n", max_key_chars + 1,
-                  kv->first.c_str(), max_value_chars + 1, kv->second,
-                  bar.c_str());
+          int count = std::max(1, (int)(20.0 * (double)kv->second / max_value));
+          fprintf(ctx_resultsFile[ctx], "# %-*s%-*" PRIu64 "%s\n",
+                  max_key_chars + 1, kv->first.c_str(), max_value_chars + 1,
+                  kv->second, std::string(count, '*').c_str());
         }
+        fprintf(ctx_resultsFile[ctx], "# %-*s%" PRIu64 "\n", max_key_chars + 1,
+                "TOTAL", total);
       }
       inst_usage_counters.clear();
     }
