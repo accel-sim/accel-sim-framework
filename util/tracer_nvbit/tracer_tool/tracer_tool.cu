@@ -5,6 +5,7 @@
 #include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -82,6 +83,7 @@ bool skip_flag = false;
 uint32_t instr_begin_interval = 0;
 uint32_t instr_end_interval = UINT32_MAX;
 int verbose = 0;
+int inst_histogram = 0;
 int enable_compress = 1;
 int print_core_id = 0;
 int exclude_pred_off = 1;
@@ -137,6 +139,11 @@ std::unordered_map<CUcontext, std::string> ctx_stats_location;
 std::unordered_map<CUcontext, int> ctx_kernelid;
 std::unordered_map<CUcontext, FILE *> ctx_resultsFile;
 std::unordered_map<CUcontext, std::string> ctx_current_kernel_name;
+
+std::unordered_map<std::string, uint64_t> inst_usage_counters;
+// reported_dynamic_instr_counter at kernel entry; the histogram must sum to
+// its growth over the kernel
+uint64_t inst_histogram_reported_base = 0;
 
 std::string kernel_ranges = "";
 
@@ -308,6 +315,9 @@ void nvbit_at_init() {
       "and cuProfilerStop. If set to 0, DYNAMIC_KERNEL_RANGE options have no "
       "effect");
   GET_VAR_INT(verbose, "TOOL_VERBOSE", 0, "Enable verbosity inside the tool");
+  GET_VAR_INT(
+      inst_histogram, "HISTOGRAM", 0,
+      "Add a histogram with instruction counts to each generated trace file");
   GET_VAR_INT(enable_compress, "TOOL_COMPRESS", 1, "Enable traces compression");
   GET_VAR_INT(print_core_id, "TOOL_TRACE_CORE", 0,
               "write the core id in the traces");
@@ -793,6 +803,11 @@ static void enter_kernel_launch(CUcontext ctx, CUfunction func,
   ctx_kernelid[ctx]++;
   ctx_current_kernel_name[ctx] =
       std::string(nvbit_get_func_name(ctx, func, true));
+  if (inst_histogram) {
+    // Graph-launched kernels never reach leave_kernel_launch: drop their counts
+    inst_usage_counters.clear();
+    inst_histogram_reported_base = reported_dynamic_instr_counter;
+  }
   recv_thread_receiving = true;
 }
 
@@ -845,6 +860,53 @@ static void leave_kernel_launch(CUcontext ctx, CUfunction func) {
   fclose(statsFile);
 
   if (!stop_report) {
+    if (inst_histogram) {
+      // Counts are received warp instructions, before spin-loop fast-forward
+      // and post-processing collapse, so the trace body may hold fewer.
+      std::vector<const std::pair<const std::string, uint64_t> *>
+          sorted_inst_usage;
+      sorted_inst_usage.reserve(inst_usage_counters.size());
+      int max_key_chars = (int)strlen("INSTRUCTION");
+      uint64_t total = 0;
+      for (const auto &kv : inst_usage_counters) {
+        sorted_inst_usage.push_back(&kv);
+        max_key_chars = std::max(max_key_chars, (int)kv.first.size());
+        total += kv.second;
+      }
+      uint64_t expected =
+          reported_dynamic_instr_counter - inst_histogram_reported_base;
+      if (total != expected) {
+        fprintf(stderr,
+                "HISTOGRAM: kernel %d histogram sums to %" PRIu64
+                " instructions, expected %" PRIu64
+                " (reported_dynamic_instr_counter delta)\n",
+                ctx_kernelid[ctx] - 1, total, expected);
+        abort();
+      }
+
+      std::sort(
+          sorted_inst_usage.begin(), sorted_inst_usage.end(),
+          [](const auto *a, const auto *b) { return a->second > b->second; });
+
+      if (!sorted_inst_usage.empty()) {
+        uint64_t max_value = sorted_inst_usage.front()->second;
+        int max_value_chars = std::max((int)strlen("FREQUENCY"),
+                                       (int)std::to_string(max_value).size());
+        fprintf(ctx_resultsFile[ctx], "# %-*s%-*sHISTOGRAM\n",
+                max_key_chars + 1, "INSTRUCTION", max_value_chars + 1,
+                "FREQUENCY");
+        for (const auto *kv : sorted_inst_usage) {
+          int count = std::max(1, (int)(20.0 * (double)kv->second / max_value));
+          fprintf(ctx_resultsFile[ctx], "# %-*s%-*" PRIu64 "%s\n",
+                  max_key_chars + 1, kv->first.c_str(), max_value_chars + 1,
+                  kv->second, std::string(count, '*').c_str());
+        }
+        fprintf(ctx_resultsFile[ctx], "# %-*s%" PRIu64 "\n", max_key_chars + 1,
+                "TOTAL", total);
+      }
+      inst_usage_counters.clear();
+    }
+
     if (!xz_compress_trace) {
       fclose(ctx_resultsFile[ctx]);
     } else {
@@ -1237,6 +1299,8 @@ void *recv_thread_fun(void *args) {
         }
 
         std::string opcode = id_to_opcode_map[trace->opcode_id];
+        if (inst_histogram)
+          inst_usage_counters[opcode] += 1;
         // only dump reg val if opcode contains: BAR
         bool dump_reg_val = false;
         if (allow_reg_val_tracing &&
